@@ -1,0 +1,16 @@
+services:
+  ublockdns:
+    build: .
+    container_name: local-ublockdns-ui
+    ports:
+      - "10053:53/udp"
+      - "8080:8080"
+    volumes:
+      - ./config.yaml:/root/config.yaml
+      - ublockdns_data:/root/data
+    environment:
+      - GOMEMLIMIT=100MiB
+    restart: unless-stopped
+
+volumes:
+  ublockdns_data:
