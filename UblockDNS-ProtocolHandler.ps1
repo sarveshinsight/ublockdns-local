@@ -29,20 +29,35 @@ if (-Not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdenti
 # The working directory when launched by protocol handler might be system32.
 # We need to switch to the script directory to run proxy.exe.
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-Set-Location $scriptDir
+Set-Location -LiteralPath $scriptDir
 
 if ($Action -eq "enable") {
     # 1. Start the proxy
     Stop-Process -Name "proxy" -ErrorAction SilentlyContinue
-    if (-Not (Test-Path "proxy.exe")) {
-        go build -o proxy.exe .\cmd\proxy\main.go
+    if (-Not (Test-Path ".\proxy.exe")) {
+        $goCmd = Get-Command go -ErrorAction SilentlyContinue
+        if (-not $goCmd) {
+            Add-Type -AssemblyName System.Windows.Forms
+            [System.Windows.Forms.MessageBox]::Show("proxy.exe not found and 'go' is not on PATH.", "UblockDNS Error")
+            exit 1
+        }
+        & $goCmd.Source build -o proxy.exe .\cmd\proxy\main.go
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path ".\proxy.exe")) {
+            Add-Type -AssemblyName System.Windows.Forms
+            [System.Windows.Forms.MessageBox]::Show("Failed to build proxy.exe.", "UblockDNS Error")
+            exit 1
+        }
     }
-    Start-Process -FilePath ".\proxy.exe" -WindowStyle Hidden
+    Start-Process -FilePath (Join-Path $scriptDir "proxy.exe") -WindowStyle Hidden
 
     # 2. Set DNS to 127.0.0.2 (and ::1 for IPv6 to prevent leaks)
     $adapters = Get-NetAdapter | Where-Object { $_.Status -eq "Up" -and $_.Name -notmatch "vEthernet|Virtual|Loopback|Bluetooth" }
     foreach ($adapter in $adapters) {
-        Set-DnsClientServerAddress -InterfaceIndex $adapter.ifIndex -ServerAddresses ("127.0.0.2", "::1")
+        try {
+            Set-DnsClientServerAddress -InterfaceIndex $adapter.ifIndex -ServerAddresses ("127.0.0.2", "::1") -ErrorAction Stop
+        } catch {
+            Set-DnsClientServerAddress -InterfaceIndex $adapter.ifIndex -ServerAddresses ("127.0.0.2") -ErrorAction SilentlyContinue
+        }
     }
 
     Add-Type -AssemblyName System.Windows.Forms
