@@ -20,6 +20,7 @@ class DuckDBStore:
             Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._conn = duckdb.connect(db_path)
+        self._conn.execute("SET memory_limit='128MB'; SET threads=2;")
         self._init_schema()
 
     def _init_schema(self) -> None:

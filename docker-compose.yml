@@ -20,6 +20,8 @@ services:
   analytics:
     build: ./analytics
     container_name: local-ublockdns-analytics
+    profiles: ["analytics"]
+    mem_limit: 256m
     expose:
       - "8090"
     volumes:
@@ -32,6 +34,8 @@ services:
       - UBLOCKDNS_DUCKDB_PATH=/app/data/analytics.duckdb
       - ANALYTICS_HOST=0.0.0.0
       - ANALYTICS_PORT=8090
+      - OMP_NUM_THREADS=1
+      - OPENBLAS_NUM_THREADS=1
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=2)"]
       interval: 10s
