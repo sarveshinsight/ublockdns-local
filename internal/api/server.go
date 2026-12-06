@@ -40,8 +40,8 @@ type Server struct {
 	updater     *updater.Updater
 	auth        *authManager
 
-	srvMu        sync.Mutex
-	httpServer   *http.Server
+	srvMu              sync.Mutex
+	httpServer         *http.Server
 	shuttingDown       atomic.Bool
 	shutdownCtx        context.Context
 	cancelCtx          context.CancelFunc
