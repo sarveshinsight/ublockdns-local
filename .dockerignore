@@ -1,4 +1,10 @@
-web/node_modules
-web/dist
-.git
-data
+.git/
+.hallmark/
+data/
+web/node_modules/
+analytics/.venv/
+analytics/.pytest_cache/
+analytics/**/__pycache__/
+analytics/*.duckdb*
+*.exe
+*.db*

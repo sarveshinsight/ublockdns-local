@@ -5,7 +5,9 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
+	"time"
 
 	"github.com/ugzv/ublockdnsclient/internal/api"
 	"github.com/ugzv/ublockdnsclient/internal/config"
@@ -31,19 +33,50 @@ func main() {
 	log.Printf("Loaded config: %v blocklists, %v custom rules", len(cfg.Blocklists), len(cfg.CustomRules))
 
 	dataDir := "./data"
-	os.MkdirAll(dataDir, 0755)
+	if err := os.MkdirAll(dataDir, 0755); err != nil {
+		log.Fatalf("Failed to create data directory %s: %v", dataDir, err)
+	}
 
 	// Initialize SQLite Database
 	if err := db.InitDB(dataDir); err != nil {
 		log.Fatalf("Failed to initialize SQLite database: %v", err)
 	}
+	defer func() {
+		if err := db.Close(); err != nil {
+			log.Printf("Failed to close SQLite database: %v", err)
+		}
+	}()
 
 	// Initialize DNS server with nil engine
 	server := resolver.NewServer(cfg.ListenAddr, cfg.UpstreamDNS, nil)
+	server.SetDataDir(dataDir)
+
+	apiAddr := strings.TrimSpace(os.Getenv("UBLOCKDNS_API_ADDR"))
+	if apiAddr == "" {
+		apiAddr = "127.0.0.1:8080"
+	}
+
+	updaterSvc := updater.NewUpdater(dataDir, nil)
+	apiServer := api.NewServer(apiAddr, cfg, server, configPath, updaterSvc)
+	apiServer.SetDataDir(dataDir)
+
+	// Wire updater callbacks through apiServer.GetConfigSnapshot so concurrent config edits are race-free.
+	updaterSvc.SetExtraURLsFunc(func() []string {
+		return apiServer.GetConfigSnapshot().Blocklists
+	})
+	updaterSvc.SetOnSyncComplete(func() {
+		cfgSnap := apiServer.GetConfigSnapshot()
+		if err := server.ReloadConfig(&cfgSnap); err != nil {
+			log.Printf("Failed to reload config after master sync: %v", err)
+		} else {
+			log.Println("Successfully reloaded config after master sync")
+		}
+	})
 
 	// Load blocklists asynchronously so UI starts immediately
 	go func() {
-		if err := server.ReloadConfig(cfg); err != nil {
+		cfgSnap := apiServer.GetConfigSnapshot()
+		if err := server.ReloadConfig(&cfgSnap); err != nil {
 			log.Printf("Failed to initialize filtering engine: %v", err)
 		} else {
 			log.Println("Filtering engine initialized")
@@ -57,18 +90,11 @@ func main() {
 		}
 	}()
 
-	// Start the Master Updater service
-	updaterSvc := updater.NewUpdater(dataDir, func() {
-		if err := server.ReloadConfig(cfg); err != nil {
-			log.Printf("Failed to reload config after master sync: %v", err)
-		} else {
-			log.Println("Successfully reloaded config after master sync")
-		}
-	})
-	go updaterSvc.Start(context.Background())
+	updaterCtx, cancelUpdater := context.WithCancel(context.Background())
+	defer cancelUpdater()
+	go updaterSvc.Start(updaterCtx)
 
 	// Start API server in background
-	apiServer := api.NewServer("0.0.0.0:8080", cfg, server, configPath, updaterSvc)
 	go func() {
 		if err := apiServer.Start(); err != nil {
 			log.Fatalf("API server failed: %v", err)
@@ -81,6 +107,16 @@ func main() {
 	<-quit
 
 	log.Println("Shutting down server...")
-	server.Save()
+	cancelUpdater()
+
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelShutdown()
+
+	if err := apiServer.Shutdown(shutdownCtx); err != nil {
+		log.Printf("API server shutdown warning: %v", err)
+	}
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		log.Printf("DNS server shutdown warning: %v", err)
+	}
 	log.Println("Logs and history saved. Goodbye!")
 }
