@@ -1,934 +1,1053 @@
-import { useState, useEffect, useMemo } from 'react'
-import { Shield, ShieldAlert, Settings, LogOut, DownloadCloud, X } from 'lucide-react'
-import { AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer } from 'recharts'
+import { useState, useEffect, useMemo, useCallback } from 'react'
+import {
+  Shield,
+  Settings,
+  Lock,
+  RefreshCw,
+  ChevronRight,
+  Search,
+} from 'lucide-react'
 import './index.css'
+import { apiRequest, bucketTrafficHistory, cleanDomainInput } from './components/ApiClient.js'
+import { DomainMonogram, DomainName } from './components/DomainMonogram.jsx'
+import { TrafficAreaChart, QueryTypeBarChart } from './components/Charts.jsx'
+import { LockScreen } from './components/PasscodeModal.jsx'
+import { ThreatLab } from './components/ThreatLab.jsx'
+import { DomainInspectorModal } from './components/DomainInspectorModal.jsx'
+import { ExceptionsModal } from './components/ExceptionsModal.jsx'
+import { ListsModal } from './components/ListsModal.jsx'
+import { SettingsModal } from './components/SettingsModal.jsx'
 
-const domainColors = ['#e63946', '#2ecc71', '#3498db', '#f39c12', '#9b59b6', '#1abc9c', '#d35400', '#34495e'];
-const getDomainColor = (domain) => {
-  if (!domain) return domainColors[0];
-  let hash = 0;
-  for (let i = 0; i < domain.length; i++) hash = domain.charCodeAt(i) + ((hash << 5) - hash);
-  return domainColors[Math.abs(hash) % domainColors.length];
-};
+const EXTRA_LISTS = [
+  {
+    name: 'Adult content',
+    desc: 'Blocks adult and explicit domains via OISD NSFW.',
+    url: 'https://nsfw.oisd.nl/',
+  },
+  {
+    name: 'Gambling',
+    desc: 'Blocks betting, casinos, and wagering networks.',
+    url: 'https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/gambling.txt',
+  },
+  {
+    name: 'Social apps',
+    desc: 'Blocks major social-network domains.',
+    url: 'https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/social.txt',
+  },
+]
 
-const DomainIcon = ({ domain }) => {
-  const [error, setError] = useState(false);
-  return (
-    <div className="domain-icon" style={{ backgroundColor: error ? getDomainColor(domain) : 'transparent' }}>
-      {!error ? (
-        <img src={`https://icons.duckduckgo.com/ip3/${domain}.ico`} onError={() => setError(true)} alt="" />
-      ) : (
-        domain ? domain.charAt(0).toUpperCase() : '?'
-      )}
-    </div>
-  );
-};
+const PROTECTION_MODES = [
+  {
+    label: 'Standard',
+    value: '1.1.1.1:853,8.8.8.8:853',
+    summary: 'Concurrent Cloudflare + Google DoT for balanced daily browsing.',
+  },
+  {
+    label: 'Family',
+    value: '94.140.14.14:853,1.1.1.3:853',
+    summary: 'AdGuard + Cloudflare Family DoT filtering adult domains upstream.',
+  },
+  {
+    label: 'Strict',
+    value: '9.9.9.9:853,94.140.14.14:853',
+    summary: 'Quad9 threat intelligence + AdGuard DNS over TLS.',
+  },
+]
+
+const VALID_VIEWS = new Set(['overview', 'threats', 'logs'])
+const VALID_FILTERS = new Set(['all', 'allowed', 'blocked', 'nxdomain'])
+const VALID_HOURS = new Set([1, 24, 48, 72, 720])
+
+function readInitialQueryState() {
+  try {
+    const params = new URLSearchParams(window.location.search)
+    const view = params.get('view')
+    const filter = params.get('filter')
+    const hours = Number(params.get('hours'))
+    return {
+      view: VALID_VIEWS.has(view) ? view : 'overview',
+      filter: VALID_FILTERS.has(filter) ? filter : 'all',
+      hours: VALID_HOURS.has(hours) ? hours : 24,
+    }
+  } catch {
+    return { view: 'overview', filter: 'all', hours: 24 }
+  }
+}
 
 export default function App() {
-  const [stats, setStats] = useState({ total_queries: 0, blocked: 0, block_rate: 0, top_queried: [], top_blocked: [], history: [] })
+  const initialQuery = readInitialQueryState()
+  const [activeView, setActiveView] = useState(initialQuery.view)
+  const [authStatus, setAuthStatus] = useState({ enabled: false, authenticated: true, checked: false })
+  const [backendOnline, setBackendOnline] = useState(true)
+  const [coreLoaded, setCoreLoaded] = useState(false)
+  const [coreError, setCoreError] = useState('')
+  const [notice, setNotice] = useState(null)
+
+  const [stats, setStats] = useState({
+    total_queries: 0,
+    blocked: 0,
+    block_rate: 0,
+    nxdomain_count: 0,
+    avg_latency_ms: 0,
+    p95_latency_ms: 0,
+    top_queried: [],
+    top_blocked: [],
+    history: [],
+    query_type_stats: [],
+    rcode_stats: [],
+  })
   const [logs, setLogs] = useState([])
-  const [updaterStatus, setUpdaterStatus] = useState(null)
-  const [visibleLogs, setVisibleLogs] = useState(15)
+  const [visibleLogs, setVisibleLogs] = useState(25)
+  const [logSearch, setLogSearch] = useState('')
+  const [logFilter, setLogFilter] = useState(initialQuery.filter)
+  const [timeframe, setTimeframe] = useState(initialQuery.hours)
+
   const [config, setConfig] = useState(null)
-  const [customRuleInput, setCustomRuleInput] = useState("")
-  
+  const [knownLists, setKnownLists] = useState([])
+  const [updaterStatus, setUpdaterStatus] = useState(null)
+
+  // Modals
+  const [selectedDomain, setSelectedDomain] = useState(null)
+  const [domainStats, setDomainStats] = useState(null)
+  const [domainFeatures, setDomainFeatures] = useState(null)
   const [showAdvanced, setShowAdvanced] = useState(false)
   const [showExceptions, setShowExceptions] = useState(false)
   const [showSettings, setShowSettings] = useState(false)
-  const [selectedDomain, setSelectedDomain] = useState(null)
-  const [domainStats, setDomainStats] = useState(null)
-  const [timeframe, setTimeframe] = useState(24) // hours
-  const [knownLists, setKnownLists] = useState([])
 
-  const fetchData = async () => {
+  // Python ML Analytics State
+  const [mlOnline, setMlOnline] = useState(false)
+  const [nowMs, setNowMs] = useState(() => Date.now())
+  const [mlSummary, setMlSummary] = useState(null)
+  const [mlTimeseries, setMlTimeseries] = useState([])
+  const [anomalies, setAnomalies] = useState([])
+  const [beacons, setBeacons] = useState([])
+  const [changepoints, setChangepoints] = useState([])
+  const [tunneling, setTunneling] = useState([])
+  const [clients, setClients] = useState([])
+  const [taxonomy, setTaxonomy] = useState([])
+  const [retraining, setRetraining] = useState(false)
+
+  const showNotice = useCallback((text, tone = 'ok') => {
+    setNotice({ text, tone })
+  }, [])
+
+  const checkAuth = useCallback(async () => {
     try {
-      const statsRes = await fetch('/api/stats')
-      if (statsRes.ok) setStats(await statsRes.json())
+      const st = await apiRequest('/api/auth/status')
+      setAuthStatus({ enabled: !!st.enabled, authenticated: !!st.authenticated, checked: true })
+      setBackendOnline(true)
+      return st
+    } catch {
+      setBackendOnline(false)
+      setAuthStatus((prev) => ({ ...prev, checked: true }))
+      return null
+    }
+  }, [])
 
-      const logsRes = await fetch('/api/logs')
-      if (logsRes.ok) {
-        const data = await logsRes.json()
-        setLogs(data || [])
-      }
+  const fetchCore = useCallback(async () => {
+    try {
+      const [statsData, logsData] = await Promise.all([
+        apiRequest(`/api/stats?hours=${timeframe}`),
+        apiRequest('/api/logs?limit=200'),
+      ])
+      if (statsData) setStats(statsData)
+      if (logsData) setLogs(logsData)
+      setBackendOnline(true)
+      setCoreLoaded(true)
+      setCoreError('')
 
       try {
-        const upRes = await fetch('/api/updater/status')
-        if (upRes.ok) setUpdaterStatus(await upRes.json())
-      } catch (e) {}
-      
+        const up = await apiRequest('/api/updater/status')
+        if (up) setUpdaterStatus(up)
+      } catch {
+        // updater status optional during startup
+      }
+
       if (!config) {
-        const configRes = await fetch('/api/config')
-        if (configRes.ok) {
-          const cfgData = await configRes.json()
-          cfgData.blocklists = cfgData.blocklists || []
-          cfgData.custom_rules = cfgData.custom_rules || []
-          setConfig(cfgData)
+        const cfg = await apiRequest('/api/config')
+        if (cfg) {
+          setConfig({
+            ...cfg,
+            blocklists: cfg.blocklists || [],
+            custom_rules: cfg.custom_rules || [],
+          })
         }
       }
 
       if (knownLists.length === 0) {
-        const catRes = await fetch('/api/catalog')
-        if (catRes.ok) {
-          const catData = await catRes.json()
-          setKnownLists(catData || [])
-        }
+        const cat = await apiRequest('/api/catalog')
+        if (cat) setKnownLists(cat)
       }
     } catch (err) {
-      console.error(err)
+      if (err.status === 401) {
+        setAuthStatus((prev) => ({ ...prev, enabled: true, authenticated: false }))
+      } else {
+        setBackendOnline(false)
+        setCoreError(err.message || 'Unable to reach local resolver API.')
+      }
+    }
+  }, [timeframe, config, knownLists.length])
+
+  useEffect(() => {
+    try {
+      const params = new URLSearchParams(window.location.search)
+      params.set('view', activeView)
+      if (timeframe !== 24) {
+        params.set('hours', String(timeframe))
+      } else {
+        params.delete('hours')
+      }
+      if (logFilter !== 'all') {
+        params.set('filter', logFilter)
+      } else {
+        params.delete('filter')
+      }
+      const query = params.toString()
+      const nextUrl = `${window.location.pathname}${query ? `?${query}` : ''}`
+      window.history.replaceState(null, '', nextUrl)
+    } catch {
+      // ignore if history replace is blocked
+    }
+  }, [activeView, timeframe, logFilter])
+
+  const fetchAnalytics = useCallback(async () => {
+    try {
+      const [summary, ts, anom, bcn, cp, tun, cli, tax] = await Promise.all([
+        apiRequest(`/api/analytics/summary?hours=${timeframe}`),
+        apiRequest(`/api/analytics/timeseries?hours=${timeframe}`),
+        apiRequest('/api/analytics/anomalies?limit=50'),
+        apiRequest('/api/analytics/beacons?limit=30'),
+        apiRequest(`/api/analytics/changepoints?hours=${timeframe}&limit=30`),
+        apiRequest('/api/analytics/tunneling?limit=20'),
+        apiRequest('/api/analytics/clients?limit=20'),
+        apiRequest(`/api/analytics/taxonomy?hours=${timeframe}`),
+      ])
+      if (summary && summary.available === false) {
+        setMlOnline(false)
+        return
+      }
+      setMlOnline(true)
+      setMlSummary(summary)
+      setMlTimeseries(Array.isArray(ts) ? ts : ts?.buckets || ts?.series || [])
+      setAnomalies(Array.isArray(anom) ? anom : anom?.anomalies || [])
+      setBeacons(Array.isArray(bcn) ? bcn : bcn?.beacons || [])
+      setChangepoints(Array.isArray(cp) ? cp : cp?.changepoints || [])
+      setTunneling(Array.isArray(tun) ? tun : tun?.domains || tun?.candidates || [])
+      setClients(Array.isArray(cli) ? cli : cli?.clients || [])
+      setTaxonomy(Array.isArray(tax) ? tax : tax?.categories || [])
+    } catch {
+      setMlOnline(false)
+    }
+  }, [timeframe])
+
+  useEffect(() => {
+    let active = true
+    const run = async () => {
+      const st = await checkAuth()
+      if (!active || !st) return
+      setNowMs(Date.now())
+    }
+    void Promise.resolve().then(run)
+    return () => {
+      active = false
+    }
+  }, [checkAuth])
+
+  useEffect(() => {
+    if (!authStatus.checked || !authStatus.authenticated) return undefined
+    let active = true
+    const tick = async () => {
+      if (!active) return
+      setNowMs(Date.now())
+      await Promise.all([fetchCore(), fetchAnalytics()])
+    }
+    void Promise.resolve().then(tick)
+    const id = setInterval(tick, 4000)
+    return () => {
+      active = false
+      clearInterval(id)
+    }
+  }, [authStatus.checked, authStatus.authenticated, fetchCore, fetchAnalytics])
+
+  // Live SSE query stream subscription
+  useEffect(() => {
+    if (!authStatus.checked || !authStatus.authenticated) return undefined
+    let source
+    try {
+      source = new EventSource('/api/stream/queries')
+      const onStreamFrame = (event) => {
+        try {
+          const entry = JSON.parse(event.data)
+          if (!entry || !entry.domain) return
+          setLogs((prev) => {
+            if (entry.id && prev.some((item) => item.id === entry.id)) {
+              return prev
+            }
+            return [entry, ...prev].slice(0, 500)
+          })
+        } catch {
+          // ignore malformed event frames
+        }
+      }
+      source.onmessage = onStreamFrame
+      source.addEventListener('query', onStreamFrame)
+    } catch {
+      return undefined
+    }
+    return () => {
+      if (source) source.close()
+    }
+  }, [authStatus.checked, authStatus.authenticated])
+
+  const handleUnlock = async (passcode) => {
+    await apiRequest('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ passcode }),
+    })
+    setAuthStatus({ enabled: true, authenticated: true, checked: true })
+    setNotice(null)
+  }
+
+  const handleLock = async () => {
+    try {
+      await apiRequest('/api/auth/logout', { method: 'POST' })
+      if (authStatus.enabled) {
+        setAuthStatus({ enabled: true, authenticated: false, checked: true })
+      } else {
+        setShowSettings(true)
+        showNotice('Set a console passcode in Settings to lock access.', 'accent')
+      }
+    } catch (err) {
+      showNotice(err.message, 'bad')
     }
   }
 
-  useEffect(() => {
-    fetchData()
-    const interval = setInterval(fetchData, 2000)
-    return () => clearInterval(interval)
-  }, [config])
+  const saveConfigToServer = async (nextConfig, okMsg) => {
+    const prevConfig = config
+    setConfig(nextConfig)
+    try {
+      const saved = await apiRequest('/api/config', {
+        method: 'POST',
+        body: JSON.stringify(nextConfig),
+      })
+      if (saved) {
+        setConfig({
+          ...saved,
+          blocklists: saved.blocklists || [],
+          custom_rules: saved.custom_rules || [],
+        })
+      }
+      if (okMsg) showNotice(okMsg, 'ok')
+      fetchCore()
+    } catch (err) {
+      setConfig(prevConfig)
+      showNotice(err.message, 'bad')
+      throw err
+    }
+  }
 
   const toggleList = async (listUrl) => {
     if (!config) return
-    const isEnabled = config.blocklists.includes(listUrl)
-    let newList = []
-    if (isEnabled) {
-      newList = config.blocklists.filter(url => url !== listUrl)
-    } else {
-      newList = [...config.blocklists, listUrl]
-    }
-    
-    const newConfig = { ...config, blocklists: newList }
-    setConfig(newConfig)
-    
-    await fetch('/api/config', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(newConfig)
-    })
-  }
-
-  const saveSettings = async (e) => {
-    e.preventDefault()
-    if (!config) return
-    const fd = new FormData(e.target)
-    const newUpstream = fd.get('upstream_dns') || config.upstream_dns
-    const newConfig = { ...config, upstream_dns: newUpstream }
-    setConfig(newConfig)
-    await fetch('/api/config', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(newConfig)
-    })
-    setShowSettings(false)
-  }
-
-  const forceUpdate = async () => {
-    try {
-      await fetch('/api/updater/force', { method: 'POST' })
-      setTimeout(fetchData, 1000)
-    } catch (e) {}
-  }
-
-  const formatTimeUntil = (nextTimestamp) => {
-    if (!nextTimestamp) return "Calculating...";
-    const diff = (nextTimestamp * 1000) - Date.now();
-    if (diff <= 0) return "Updating...";
-    const hours = Math.floor(diff / (1000 * 60 * 60));
-    const minutes = Math.floor((diff % (1000 * 60 * 60)) / (1000 * 60));
-    return `${hours}h ${minutes}m`;
-  };
-
-  const formatLastUpdate = (lastTimestamp) => {
-    if (!lastTimestamp) return "Never";
-    const d = new Date(lastTimestamp * 1000);
-    return d.toLocaleString();
-  };
-
-  const generateChartData = (historyList, tf) => {
-    const hist = historyList || []
-    const now = new Date()
-    
-    let buckets = []
-    let isDaily = tf > 72
-    let isHourly = tf > 1 && tf <= 72
-    let isMinutely = tf === 1
-    
-    if (isDaily) {
-      const currentDay = Math.floor(now.getTime() / 1000 / 86400) * 86400
-      const days = tf / 24
-      
-      for (let i = days - 1; i >= 0; i--) {
-        const ts = currentDay - (i * 86400)
-        const d = new Date(ts * 1000)
-        buckets.push({
-          timestamp: ts,
-          time: `${d.getMonth() + 1}/${d.getDate()}`,
-          queries: 0,
-          blocked: 0
-        })
-      }
-      
-      hist.forEach(h => {
-        const dayTs = Math.floor(h.timestamp / 86400) * 86400
-        const bucket = buckets.find(b => b.timestamp === dayTs)
-        if (bucket) {
-          bucket.queries += h.queries || 0
-          bucket.blocked += h.blocked || 0
-        }
-      })
-    } else if (isHourly) {
-      const currentHour = Math.floor(now.getTime() / 1000 / 3600) * 3600
-      for (let i = tf - 1; i >= 0; i--) {
-        const ts = currentHour - (i * 3600)
-        const d = new Date(ts * 1000)
-        let hours = d.getHours()
-        let ampm = hours >= 12 ? 'PM' : 'AM'
-        hours = hours % 12
-        hours = hours ? hours : 12
-        buckets.push({
-          timestamp: ts,
-          time: `${hours}:00 ${ampm}`,
-          queries: 0,
-          blocked: 0
-        })
-      }
-      
-      hist.forEach(h => {
-        const hourTs = Math.floor(h.timestamp / 3600) * 3600
-        const bucket = buckets.find(b => b.timestamp === hourTs)
-        if (bucket) {
-          bucket.queries += h.queries || 0
-          bucket.blocked += h.blocked || 0
-        }
-      })
-    } else if (isMinutely) {
-      const current5Min = Math.floor(now.getTime() / 1000 / 300) * 300
-      
-      for (let i = 11; i >= 0; i--) {
-        const ts = current5Min - (i * 300)
-        const d = new Date(ts * 1000)
-        let hours = d.getHours()
-        let mins = d.getMinutes()
-        let ampm = hours >= 12 ? 'PM' : 'AM'
-        hours = hours % 12
-        hours = hours ? hours : 12
-        buckets.push({
-          timestamp: ts,
-          time: `${hours}:${mins.toString().padStart(2, '0')} ${ampm}`,
-          queries: 0,
-          blocked: 0
-        })
-      }
-      
-      hist.forEach(h => {
-        const minTs = Math.floor(h.timestamp / 300) * 300
-        const bucket = buckets.find(b => b.timestamp === minTs)
-        if (bucket) {
-          bucket.queries += h.queries || 0
-          bucket.blocked += h.blocked || 0
-        }
-      })
-    }
-    return buckets
-  }
-
-  const chartData = useMemo(() => generateChartData(stats.history, timeframe), [stats.history, timeframe])
-  const domainChartData = useMemo(() => generateChartData(domainStats?.history, timeframe), [domainStats?.history, timeframe])
-
-  const openDomainModal = async (domain) => {
-    setSelectedDomain(domain)
-    setDomainStats(null)
-    try {
-      const res = await fetch(`/api/domain/${domain}`)
-      if (res.ok) {
-        setDomainStats(await res.json())
-      }
-    } catch (e) {
-      console.error(e)
-    }
-  }
-
-  const addCustomRule = async (domain, isBlock) => {
-    if (!config) return
-    let cleanDomain = domain.replace(/^(?:\|\||@@\|\|)?(.*?)\^?$/, '$1').trim()
-    if (!cleanDomain) return
-
-    try {
-      if (cleanDomain.startsWith('http://') || cleanDomain.startsWith('https://')) {
-        cleanDomain = new URL(cleanDomain).hostname
-      } else if (cleanDomain.includes('/')) {
-        cleanDomain = cleanDomain.split('/')[0]
-      }
-    } catch (e) {
-      // fallback to whatever was there if parsing fails
-    }
-
-    const blockRule = `||${cleanDomain}^`
-    const allowRule = `@@||${cleanDomain}^`
-    const targetRule = isBlock ? blockRule : allowRule
-    const oppositeRule = isBlock ? allowRule : blockRule
-    
-    let currentRules = config.custom_rules || []
-    
-    // If the target rule already exists, do nothing
-    if (currentRules.includes(targetRule)) return
-    
-    // Remove the opposite rule if it exists
-    currentRules = currentRules.filter(r => r !== oppositeRule)
-    
-    const newRules = [...currentRules, targetRule]
-    const newConfig = { ...config, custom_rules: newRules }
-    setConfig(newConfig)
-    
-    // Optimistic UI update
-    if (domainStats && selectedDomain === cleanDomain) {
-      setDomainStats(prev => prev ? { ...prev, is_blocked: isBlock } : prev)
-    }
-
-    // Fire and forget
-    fetch('/api/config', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(newConfig)
-    }).then(() => {
-      fetchData()
-    })
-  }
-
-  const removeCustomRule = async (ruleToRemove) => {
-    if (!config) return
-    const newRules = (config.custom_rules || []).filter(r => r !== ruleToRemove)
-    const newConfig = { ...config, custom_rules: newRules }
-    setConfig(newConfig)
-    
-    fetch('/api/config', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(newConfig)
-    }).then(() => {
-      fetchData()
-    })
-  }
-
-  const toggleCustomRuleState = async (ruleStr) => {
-    if (!config) return
-    let newRule
-    if (ruleStr.startsWith('! ')) {
-      newRule = ruleStr.substring(2)
-    } else {
-      newRule = '! ' + ruleStr
-    }
-    const newRules = (config.custom_rules || []).map(r => r === ruleStr ? newRule : r)
-    const newConfig = { ...config, custom_rules: newRules }
-    setConfig(newConfig)
-    
-    fetch('/api/config', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(newConfig)
-    }).then(() => {
-      fetchData()
-    })
-  }
-
-  const parseRuleForDisplay = (ruleStr) => {
-    const isEnabled = !ruleStr.startsWith('! ')
-    const text = ruleStr.replace(/^!\s*/, '')
-    const isAllowed = text.startsWith('@@')
-    const cleanDomain = text.replace(/^(?:@@)?\|\|(.*?)\^?$/, '$1')
-    return { domain: cleanDomain, isAllowed, isEnabled, raw: ruleStr }
+    const active = config.blocklists.includes(listUrl)
+    const nextLists = active
+      ? config.blocklists.filter((u) => u !== listUrl)
+      : [...config.blocklists, listUrl]
+    await saveConfigToServer({ ...config, blocklists: nextLists }, 'Blocklist selection updated and reloading.')
   }
 
   const updateUpstreamDNS = async (value) => {
     if (!config) return
-    const newConfig = { ...config, upstream_dns: value }
-    setConfig(newConfig)
-    fetch('/api/config', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(newConfig)
-    }).then(() => fetchData())
+    await saveConfigToServer({ ...config, upstream_dns: value }, 'Upstream DNS updated.')
   }
 
-  // knownLists is now fetched from the backend catalog
+  const addCustomRule = async (rawDomain, isBlock) => {
+    if (!config) return
+    const clean = cleanDomainInput(rawDomain)
+    if (!clean) {
+      showNotice('Enter a valid domain name before adding a rule.', 'bad')
+      return
+    }
+    const blockRule = `||${clean}^`
+    const allowRule = `@@||${clean}^`
+    const targetRule = isBlock ? blockRule : allowRule
+    const oppositeRule = isBlock ? allowRule : blockRule
+
+    const filtered = (config.custom_rules || []).filter((r) => r !== oppositeRule && r !== targetRule)
+    const nextRules = [...filtered, targetRule]
+    if (domainStats && selectedDomain === clean) {
+      setDomainStats((prev) => (prev ? { ...prev, is_blocked: isBlock, rule: targetRule, list_id: 9999 } : prev))
+    }
+    await saveConfigToServer({ ...config, custom_rules: nextRules }, `${isBlock ? 'Blocked' : 'Allowed'} ${clean}.`)
+  }
+
+  const toggleCustomRuleState = async (ruleStr) => {
+    if (!config) return
+    const nextRule = ruleStr.startsWith('! ') ? ruleStr.slice(2) : `! ${ruleStr}`
+    const nextRules = (config.custom_rules || []).map((r) => (r === ruleStr ? nextRule : r))
+    await saveConfigToServer({ ...config, custom_rules: nextRules }, 'Custom rule state updated.')
+  }
+
+  const removeCustomRule = async (ruleStr) => {
+    if (!config) return
+    const nextRules = (config.custom_rules || []).filter((r) => r !== ruleStr)
+    await saveConfigToServer({ ...config, custom_rules: nextRules }, 'Removed custom rule.')
+  }
+
+  const bulkImportRules = async (lines) => {
+    if (!config) return
+    const normalized = []
+    for (const line of lines) {
+      if (line.startsWith('@@||') || line.startsWith('||') || line.startsWith('! ')) {
+        normalized.push(line)
+      } else {
+        const clean = cleanDomainInput(line)
+        if (clean) normalized.push(`||${clean}^`)
+      }
+    }
+    const merged = Array.from(new Set([...(config.custom_rules || []), ...normalized]))
+    await saveConfigToServer({ ...config, custom_rules: merged }, `Added ${normalized.length} imported rules.`)
+  }
+
+  const handleUpdatePasscode = async (currentPasscode, newPasscode) => {
+    const res = await apiRequest('/api/auth/passcode', {
+      method: 'POST',
+      body: JSON.stringify({ current_passcode: currentPasscode, new_passcode: newPasscode }),
+    })
+    setAuthStatus((prev) => ({ ...prev, enabled: !!res?.enabled, authenticated: true }))
+  }
+
+  const forceUpdate = async () => {
+    try {
+      await apiRequest('/api/updater/force', { method: 'POST' })
+      showNotice('Blocklist feed sync triggered.', 'ok')
+      setTimeout(fetchCore, 1200)
+    } catch (err) {
+      showNotice(err.message, 'bad')
+    }
+  }
+
+  const handleRetrain = async () => {
+    setRetraining(true)
+    try {
+      await apiRequest('/api/analytics/retrain', { method: 'POST' })
+      showNotice('Isolation Forest model refitted on latest DuckDB feature matrix.', 'ok')
+      await fetchAnalytics()
+    } catch (err) {
+      showNotice(err.message, 'bad')
+    } finally {
+      setRetraining(false)
+    }
+  }
+
+  const openDomainModal = async (domain) => {
+    const clean = (domain || '').replace(/\.$/, '')
+    setSelectedDomain(clean)
+    setDomainStats(null)
+    setDomainFeatures(null)
+    try {
+      const ds = await apiRequest(`/api/domain/${encodeURIComponent(clean)}`)
+      setDomainStats(ds)
+    } catch {
+      // leave fallback null
+    }
+    try {
+      const df = await apiRequest(`/api/analytics/features/domain/${encodeURIComponent(clean)}`)
+      if (df && df.available !== false) setDomainFeatures(df)
+    } catch {
+      // analytics optional
+    }
+  }
+
+  const chartData = useMemo(() => bucketTrafficHistory(stats.history, timeframe), [stats.history, timeframe])
+  const domainChartData = useMemo(() => bucketTrafficHistory(domainStats?.history, timeframe), [domainStats?.history, timeframe])
+
+  const filteredLogs = useMemo(() => {
+    const q = logSearch.trim().toLowerCase()
+    return (logs || []).filter((l) => {
+      if (logFilter === 'blocked' && l.action !== 'BLOCKED') return false
+      if (logFilter === 'allowed' && l.action !== 'ALLOWED') return false
+      if (logFilter === 'nxdomain' && l.rcode !== 'NXDOMAIN') return false
+      if (q && !(l.domain || '').toLowerCase().includes(q)) return false
+      return true
+    })
+  }, [logs, logSearch, logFilter])
+
+  const formatTimeUntil = (nextTs) => {
+    if (!nextTs) return 'Pending'
+    const diff = nextTs * 1000 - nowMs
+    if (diff <= 0) return 'Due now'
+    const h = Math.floor(diff / 3600000)
+    const m = Math.floor((diff % 3600000) / 60000)
+    return `${h}h ${m}m`
+  }
+
+  const formatLastUpdate = (ts) => {
+    if (!ts) return 'Never'
+    return new Date(ts * 1000).toLocaleString()
+  }
+
+  const activeProtection = PROTECTION_MODES.find((m) => m.value === config?.upstream_dns)
+
+  if (authStatus.checked && !authStatus.authenticated) {
+    return <LockScreen onUnlock={handleUnlock} />
+  }
 
   return (
     <>
-      <div className="topbar">
-        <div className="logo-section">
-          <ShieldAlert className="logo-icon" size={24} />
-          <span>uBlockDNS LOCAL</span>
-        </div>
-        <button className="btn"><LogOut size={16} style={{marginRight: '8px', verticalAlign: 'middle'}}/> LOGOUT</button>
-      </div>
-
-      <div className="main-content">
-        <div className="left-panel">
-          <div className="card">
-            <div className="card-header">Overview</div>
-            <div className="stats-grid">
-              <div className="stat-item">
-                <span className="stat-value">{stats.total_queries}</span>
-                <span className="stat-label">Total Queries</span>
-              </div>
-              <div className="stat-item">
-                <span className="stat-value">{stats.blocked}</span>
-                <span className="stat-label">Blocked</span>
-              </div>
-              <div className="stat-item">
-                <span className="stat-value">{stats.block_rate.toFixed(1)}%</span>
-                <span className="stat-label">Block Rate</span>
-              </div>
-            </div>
+      <header className="console-topbar">
+        <div className="console-topbar__inner">
+          <div className="wordmark">
+            <span className="wordmark__badge" aria-hidden="true">
+              <Shield size={17} aria-hidden="true" />
+            </span>
+            <span>uBlockDNS</span>
           </div>
 
-          <div className="card">
-            <div className="card-header" style={{ display: 'flex', justifyContent: 'space-between' }}>
-              <span>Activity</span>
-              <select 
-                value={timeframe} 
-                onChange={(e) => setTimeframe(Number(e.target.value))}
-                style={{ backgroundColor: '#0d0d0d', color: '#e0e0e0', border: '1px solid #2a2a2a', borderRadius: '4px', padding: '2px 8px', outline: 'none', fontSize: '0.8rem' }}
+          <nav className="topbar-nav" aria-label="Console views">
+            {[
+              { id: 'overview', label: 'Overview' },
+              { id: 'threats', label: 'Threat lab', count: anomalies.length },
+              { id: 'logs', label: 'Query stream' },
+            ].map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                className="nav-tab"
+                aria-current={activeView === tab.id ? 'page' : undefined}
+                onClick={() => setActiveView(tab.id)}
               >
-                <option value={1}>Past Hour</option>
-                <option value={24}>24 Hours</option>
-                <option value={48}>48 Hours</option>
-                <option value={72}>72 Hours</option>
-                <option value={720}>Past Month</option>
-              </select>
-            </div>
-            <div style={{ display: 'flex', gap: '20px', marginBottom: '10px', fontSize: '0.8rem' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}><div style={{width: 8, height: 8, borderRadius: '50%', backgroundColor: '#888'}}></div> Queries</div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}><div style={{width: 8, height: 8, borderRadius: '50%', backgroundColor: '#e63946'}}></div> Blocked</div>
-            </div>
-            <div style={{ width: '100%', height: 200 }}>
-              <ResponsiveContainer>
-                <AreaChart data={chartData}>
-                  <defs>
-                    <linearGradient id="colorBlocked" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#e63946" stopOpacity={0.8}/>
-                      <stop offset="95%" stopColor="#e63946" stopOpacity={0}/>
-                    </linearGradient>
-                    <linearGradient id="colorQueries" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#888888" stopOpacity={0.3}/>
-                      <stop offset="95%" stopColor="#888888" stopOpacity={0}/>
-                    </linearGradient>
-                  </defs>
-                  <XAxis dataKey="time" stroke="#888888" fontSize={12} tickLine={false} axisLine={false} />
-                  <Tooltip contentStyle={{backgroundColor: '#151515', borderColor: '#2a2a2a'}} />
-                  <Area type="monotone" dataKey="queries" stroke="#888888" fillOpacity={1} fill="url(#colorQueries)" />
-                  <Area type="monotone" dataKey="blocked" stroke="#e63946" fillOpacity={1} fill="url(#colorBlocked)" />
-                </AreaChart>
-              </ResponsiveContainer>
-            </div>
-          </div>
+                <span>{tab.label}</span>
+                {tab.count > 0 && <span className="nav-tab__count">{tab.count}</span>}
+              </button>
+            ))}
+          </nav>
 
-          <div style={{ display: 'flex', gap: '20px', marginBottom: '20px' }}>
-            <div className="domain-card">
-              <div className="domain-list-header">TOP BLOCKED DOMAINS</div>
-              <ul className="domain-list">
-                {(stats.top_blocked || []).length === 0 && <li style={{color: '#888'}}>No blocked queries yet</li>}
-                {(stats.top_blocked || []).map((item, i) => (
-                  <li key={i} className="domain-list-item" onClick={() => openDomainModal(item.domain)}>
-                    <span className="domain-rank">{i + 1}</span>
-                    <DomainIcon domain={item.domain} />
-                    <span className="domain-name" title={item.domain}>{item.domain}</span>
-                    <span className="domain-count-blocked">{item.count}</span>
-                    <span className="domain-chevron">&gt;</span>
-                  </li>
-                ))}
-              </ul>
-            </div>
-            
-            <div className="domain-card">
-              <div className="domain-list-header">MOST VISITED DOMAINS</div>
-              <ul className="domain-list">
-                {(stats.top_queried || []).length === 0 && <li style={{color: '#888'}}>No queries yet</li>}
-                {(stats.top_queried || []).map((item, i) => (
-                  <li key={i} className="domain-list-item" onClick={() => openDomainModal(item.domain)}>
-                    <span className="domain-rank">{i + 1}</span>
-                    <DomainIcon domain={item.domain} />
-                    <span className="domain-name" title={item.domain}>{item.domain}</span>
-                    <span className="domain-count-visited">{item.count}</span>
-                    <span className="domain-chevron">&gt;</span>
-                  </li>
-                ))}
-              </ul>
-            </div>
+          <div className="topbar-actions">
+            <span className={`state-pill ${backendOnline ? 'state-pill--ok' : 'state-pill--bad'}`}>
+              {backendOnline ? 'DNS online' : 'DNS unreachable'}
+            </span>
+            <span className={`state-pill state-pill--hide-sm ${mlOnline ? 'state-pill--cool' : 'state-pill--warn'}`}>
+              {mlOnline ? 'DuckDB ML active' : 'ML offline'}
+            </span>
+            <button type="button" className="btn btn--quiet" onClick={() => setShowSettings(true)}>
+              <Settings size={15} aria-hidden="true" />
+              Settings
+            </button>
+            <button type="button" className="btn btn--quiet" onClick={handleLock}>
+              <Lock size={15} aria-hidden="true" />
+              {authStatus.enabled ? 'Lock' : 'Passcode'}
+            </button>
           </div>
+        </div>
+      </header>
 
-          <div className="card" style={{ flex: 1, display: 'flex', flexDirection: 'column' }}>
-            <div className="card-header" style={{ display: 'flex', justifyContent: 'space-between' }}>
-              <span>Recent Queries</span>
-              <span style={{ color: '#2ecc71', display: 'flex', alignItems: 'center', gap: '4px'}}><div style={{width: 6, height: 6, borderRadius: '50%', backgroundColor: '#2ecc71'}}></div> CONNECTED</span>
+      <main className="console-shell">
+        <div className="console-main">
+          {coreError && (
+            <div className="notice-banner notice-banner--bad" role="alert">
+              <span>{coreError}</span>
+              <button type="button" className="btn btn--sm" onClick={fetchCore}>
+                Retry
+              </button>
             </div>
-            
-            {logs.length === 0 ? (
-              <div style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', color: '#888' }}>
-                <Shield size={64} style={{ opacity: 0.2, marginBottom: '1rem' }} />
-                <h3>Waiting for your first DNS query...</h3>
-                <p>Set up your device to point to 127.0.0.1:10053, then try visiting any website.</p>
+          )}
+
+          {notice && (
+            <div className={`notice-banner notice-banner--${notice.tone}`} role="status" aria-live="polite">
+              <span>{notice.text}</span>
+              <button type="button" className="btn btn--quiet btn--sm" onClick={() => setNotice(null)}>
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          {activeView === 'overview' && (
+            <>
+              <div className="view-head">
+                <div>
+                  <h1 className="view-title">Resolver overview</h1>
+                  <p className="panel__meta">Live traffic telemetry, anomaly alerts, and domain leaderboards</p>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-sm)' }}>
+                  <label htmlFor="timeframe-select" className="visually-hidden">Timeframe</label>
+                  <select
+                    id="timeframe-select"
+                    className="select"
+                    style={{ width: 'auto' }}
+                    value={timeframe}
+                    onChange={(e) => setTimeframe(Number(e.target.value))}
+                  >
+                    <option value={1}>Past hour</option>
+                    <option value={24}>24 hours</option>
+                    <option value={48}>48 hours</option>
+                    <option value={72}>72 hours</option>
+                    <option value={720}>Past month</option>
+                  </select>
+                </div>
               </div>
-            ) : (
-              <>
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Domain</th>
-                    <th>Type</th>
-                    <th>Action</th>
-                    <th>Speed</th>
-                    <th>Seen</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {logs.slice(0, visibleLogs).map((log, i) => (
-                    <tr key={i} style={{ cursor: 'pointer' }} onClick={() => openDomainModal(log.domain)}>
-                      <td>
-                        <div className="text-truncate" title={log.domain}>{log.domain}</div>
-                      </td>
-                      <td><span style={{color: '#888', fontSize: '0.7rem'}}>{log.type}</span></td>
-                      <td>
-                        <span className={log.action === 'BLOCKED' ? 'badge-blocked' : 'badge-allowed'}>
-                          {log.action}
-                        </span>
-                      </td>
-                      <td>{log.speed}</td>
-                      <td>{log.seen.split('T')[1]?.split('Z')[0] || log.seen}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-              {logs.length > visibleLogs && (
-                <div style={{ textAlign: 'center', marginTop: '10px' }}>
-                  <button className="btn" onClick={() => setVisibleLogs(prev => prev + 15)}>
-                    View More
-                  </button>
+
+              <section className="readings-strip" aria-label="Resolver telemetry summary">
+                <div className="reading-cell">
+                  <span className="reading-cell__label">Total queries</span>
+                  <span className="reading-cell__value reading-cell__value--cool">
+                    {coreLoaded ? (stats.total_queries ?? 0).toLocaleString() : '—'}
+                  </span>
+                  <span className="reading-cell__sub">Window {timeframe}h</span>
+                </div>
+                <div className="reading-cell">
+                  <span className="reading-cell__label">Blocked</span>
+                  <span className="reading-cell__value reading-cell__value--bad">
+                    {coreLoaded ? (stats.blocked ?? 0).toLocaleString() : '—'}
+                  </span>
+                  <span className="reading-cell__sub">{(stats.block_rate ?? 0).toFixed(1)}% filtered</span>
+                </div>
+                <div className="reading-cell">
+                  <span className="reading-cell__label">Anomaly alerts</span>
+                  <span className={`reading-cell__value ${anomalies.length > 0 ? 'reading-cell__value--accent' : ''}`}>
+                    {mlOnline ? anomalies.length : '—'}
+                  </span>
+                  <span className="reading-cell__sub">Isolation Forest</span>
+                </div>
+                <div className="reading-cell">
+                  <span className="reading-cell__label">NXDOMAIN hits</span>
+                  <span className="reading-cell__value">
+                    {coreLoaded ? (stats.nxdomain_count ?? 0).toLocaleString() : '—'}
+                  </span>
+                  <span className="reading-cell__sub">
+                    {mlOnline ? `z ${(mlSummary?.max_nxdomain_z ?? 0).toFixed(2)}` : 'Resolver metric'}
+                  </span>
+                </div>
+                <div className="reading-cell">
+                  <span className="reading-cell__label">Mean / p95</span>
+                  <span className="reading-cell__value">
+                    {coreLoaded ? `${(stats.avg_latency_ms ?? 0).toFixed(1)}\u00A0ms` : '—'}
+                  </span>
+                  <span className="reading-cell__sub">p95 {(stats.p95_latency_ms ?? 0).toFixed(1)}{'\u00A0'}ms</span>
+                </div>
+              </section>
+
+              <section className="panel">
+                <div className="panel__head">
+                  <div>
+                    <h2 className="panel__title">DNS query activity</h2>
+                    <p className="panel__meta">Allowed resolutions compared against sinkholed requests</p>
+                  </div>
+                </div>
+                {!coreLoaded ? (
+                  <div className="skeleton-stack" aria-busy="true" aria-label="Loading query chart">
+                    <div className="skeleton-line" style={{ width: '48%' }} />
+                    <div className="skeleton-line" style={{ width: '100%', height: '160px' }} />
+                  </div>
+                ) : (
+                  <>
+                    <div className="chart-legend">
+                      <span className="legend-item">
+                        <span className="legend-swatch legend-swatch--cool" aria-hidden="true" />
+                        Queries
+                      </span>
+                      <span className="legend-item">
+                        <span className="legend-swatch legend-swatch--bad" aria-hidden="true" />
+                        Blocked
+                      </span>
+                    </div>
+                    <TrafficAreaChart data={chartData} />
+                  </>
+                )}
+              </section>
+
+              <div className="split-panels">
+                <section className="panel panel--flush">
+                  <div className="panel__head">
+                    <h2 className="panel__title">Top blocked domains</h2>
+                    <span className="panel__meta">Sinkholed hits</span>
+                  </div>
+                  {(stats.top_blocked || []).length === 0 ? (
+                    <div className="empty-state">
+                      <p className="empty-state__title">No blocked queries yet</p>
+                    </div>
+                  ) : (
+                    <ul className="domain-rows">
+                      {stats.top_blocked.slice(0, 6).map((item, idx) => (
+                        <li key={item.domain}>
+                          <button
+                            type="button"
+                            className="domain-row-btn"
+                            onClick={() => openDomainModal(item.domain)}
+                          >
+                            <span className="domain-rank">{idx + 1}</span>
+                            <DomainMonogram domain={item.domain} blocked />
+                            <DomainName domain={item.domain} className="domain-name" maxLen={28} />
+                            <span className="domain-count domain-count--bad">{item.count}</span>
+                            <ChevronRight size={15} aria-hidden="true" />
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </section>
+
+                <section className="panel panel--flush">
+                  <div className="panel__head">
+                    <h2 className="panel__title">Most visited domains</h2>
+                    <span className="panel__meta">Total resolutions</span>
+                  </div>
+                  {(stats.top_queried || []).length === 0 ? (
+                    <div className="empty-state">
+                      <p className="empty-state__title">No queries recorded yet</p>
+                    </div>
+                  ) : (
+                    <ul className="domain-rows">
+                      {stats.top_queried.slice(0, 6).map((item, idx) => (
+                        <li key={item.domain}>
+                          <button
+                            type="button"
+                            className="domain-row-btn"
+                            onClick={() => openDomainModal(item.domain)}
+                          >
+                            <span className="domain-rank">{idx + 1}</span>
+                            <DomainMonogram domain={item.domain} />
+                            <DomainName domain={item.domain} className="domain-name" maxLen={28} />
+                            <span className="domain-count">{item.count}</span>
+                            <ChevronRight size={15} aria-hidden="true" />
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </section>
+              </div>
+
+              {((stats.query_type_stats || []).length > 0 || (stats.rcode_stats || []).length > 0) && (
+                <div className="split-panels">
+                  <section className="panel">
+                    <div className="panel__head">
+                      <h2 className="panel__title">Query record types</h2>
+                      <span className="panel__meta">Distribution across lookups</span>
+                    </div>
+                    <QueryTypeBarChart data={stats.query_type_stats} />
+                  </section>
+
+                  <section className="panel panel--flush">
+                    <div className="panel__head">
+                      <h2 className="panel__title">Response codes</h2>
+                      <span className="panel__meta">Resolver reply status</span>
+                    </div>
+                    {(stats.rcode_stats || []).length === 0 ? (
+                      <div className="empty-state">
+                        <p className="empty-state__title">No response code stats yet</p>
+                      </div>
+                    ) : (
+                      <div className="rcode-list">
+                        {stats.rcode_stats.map((r) => {
+                          const total = Math.max(1, stats.total_queries || 1)
+                          const pct = Math.min(100, Math.round((r.count / total) * 100))
+                          const fillCls = r.rcode === 'NXDOMAIN' ? 'rcode-bar-fill--accent' : r.rcode === 'SERVFAIL' ? 'rcode-bar-fill--bad' : 'rcode-bar-fill--cool'
+                          return (
+                            <div key={r.rcode} className="rcode-row">
+                              <span className="mono-cell">{r.rcode}</span>
+                              <span className="mono-cell" style={{ color: 'var(--color-muted)' }}>
+                                {r.count.toLocaleString()} ({pct}%)
+                              </span>
+                              <div className="rcode-bar-track" aria-hidden="true">
+                                <div className={`rcode-bar-fill ${fillCls}`} style={{ width: `${Math.max(3, pct)}%` }} />
+                              </div>
+                            </div>
+                          )
+                        })}
+                      </div>
+                    )}
+                  </section>
                 </div>
               )}
-              </>
-            )}
-          </div>
+            </>
+          )}
+
+          {activeView === 'threats' && (
+            <ThreatLab
+              mlOnline={mlOnline}
+              mlSummary={mlSummary}
+              mlTimeseries={mlTimeseries}
+              anomalies={anomalies}
+              beacons={beacons}
+              changepoints={changepoints}
+              tunneling={tunneling}
+              clients={clients}
+              taxonomy={taxonomy}
+              onRetrain={handleRetrain}
+              retraining={retraining}
+              onSelectDomain={openDomainModal}
+              onBlockDomain={(dom) => addCustomRule(dom, true)}
+            />
+          )}
+
+          {(activeView === 'overview' || activeView === 'logs') && (
+            <>
+              {activeView === 'logs' && (
+                <div className="view-head">
+                  <div>
+                    <h1 className="view-title">DNS query stream</h1>
+                    <p className="panel__meta">Live resolver ledger via SQLite WAL and SSE</p>
+                  </div>
+                </div>
+              )}
+              <section className="panel panel--flush">
+                <div className="panel__head">
+                  <div>
+                    <h2 className="panel__title">Recent DNS stream</h2>
+                    <p className="panel__meta">{filteredLogs.length} matching entries</p>
+                  </div>
+                <div className="seg-group" role="group" aria-label="Filter query outcome">
+                  {[
+                    { id: 'all', label: 'All' },
+                    { id: 'allowed', label: 'Allowed' },
+                    { id: 'blocked', label: 'Blocked' },
+                    { id: 'nxdomain', label: 'NXDOMAIN' },
+                  ].map((f) => (
+                    <button
+                      key={f.id}
+                      type="button"
+                      className="seg-btn"
+                      aria-pressed={logFilter === f.id}
+                      onClick={() => setLogFilter(f.id)}
+                    >
+                      {f.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div style={{ padding: 'var(--space-sm) var(--space-lg)', borderBottom: 'var(--rule-hair) solid var(--color-rule)' }}>
+                <div className="input-row" style={{ alignItems: 'center' }}>
+                  <Search size={16} aria-hidden="true" style={{ color: 'var(--color-muted)', flexShrink: 0 }} />
+                  <label htmlFor="log-search-input" className="visually-hidden">Search domains in recent queries</label>
+                  <input
+                    id="log-search-input"
+                    type="search"
+                    className="input input--mono"
+                    value={logSearch}
+                    onChange={(e) => setLogSearch(e.target.value)}
+                    placeholder="Filter by domain substring…"
+                  />
+                </div>
+              </div>
+
+              {filteredLogs.length === 0 ? (
+                <div className="empty-state">
+                  <Shield size={28} aria-hidden="true" />
+                  <p className="empty-state__title">Waiting for DNS queries…</p>
+                  <p>Point your device DNS to 127.0.0.1:10053 or enable the Windows proxy to stream queries.</p>
+                </div>
+              ) : (
+                <>
+                  <div className="table-wrap">
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          <th>Domain</th>
+                          <th>Type</th>
+                          <th>Rcode</th>
+                          <th>Action</th>
+                          <th>Latency</th>
+                          <th>Seen</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {filteredLogs.slice(0, activeView === 'logs' ? Math.max(visibleLogs, 50) : visibleLogs).map((log, idx) => {
+                          const chipCls =
+                            log.action === 'BLOCKED'
+                              ? 'chip--bad'
+                              : log.action === 'ERROR'
+                                ? 'chip--accent'
+                                : 'chip--ok'
+                          const seenShort = (log.seen || '').split('T')[1]?.split('Z')[0] || log.seen
+                          return (
+                            <tr
+                              key={log.id || `${log.domain}-${log.seen}-${idx}`}
+                              className="row-interactive"
+                              onClick={() => openDomainModal(log.domain)}
+                            >
+                              <td>
+                                <DomainName domain={log.domain} maxLen={28} />
+                              </td>
+                              <td className="mono-cell" data-label="Type">{log.type}</td>
+                              <td className="mono-cell" data-label="Rcode">{log.rcode || 'NOERROR'}</td>
+                              <td data-label="Action">
+                                <span className={`chip ${chipCls}`}>{log.action}</span>
+                              </td>
+                              <td className="mono-cell" data-label="Latency">{log.speed}</td>
+                              <td className="mono-cell" data-label="Seen">{seenShort}</td>
+                            </tr>
+                          )
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                  {filteredLogs.length > visibleLogs && (
+                    <div style={{ padding: 'var(--space-md)', textAlign: 'center', borderTop: 'var(--rule-hair) solid var(--color-rule)' }}>
+                      <button type="button" className="btn" onClick={() => setVisibleLogs((v) => v + 25)}>
+                        Load 25 more rows
+                      </button>
+                    </div>
+                  )}
+                </>
+              )}
+              </section>
+            </>
+          )}
         </div>
 
-        <div className="right-panel">
-          <div className="card">
-            <div className="card-header" style={{display: 'flex', alignItems: 'center', gap: '8px'}}>
-               <div style={{width: 24, height: 24, backgroundColor: '#e63946', borderRadius: '4px', display: 'flex', alignItems: 'center', justifyContent: 'center'}}>
-                 <ShieldAlert size={14} color="#fff" />
-               </div>
-               CONNECTION
+        <aside className="console-rail" aria-label="Resolver configuration and feeds">
+          <section className="panel">
+            <div className="panel__head">
+              <h2 className="panel__title">Connection</h2>
+              <span className="chip chip--cool mono-cell">127.0.0.1:10053</span>
             </div>
-            <div style={{ marginBottom: '1.5rem', borderBottom: '1px solid #2a2a2a', paddingBottom: '1.5rem' }}>
-              <label style={{ display: 'block', fontSize: '0.8rem', color: '#888', marginBottom: '8px'}}>DNS Provider</label>
-              <select 
-                style={{ width: '100%', padding: '12px', backgroundColor: '#0d0d0d', border: '1px solid #2a2a2a', borderRadius: '4px', color: '#e0e0e0', outline: 'none' }}
-                value={config?.upstream_dns || "1.1.1.1:853,8.8.8.8:853"}
+
+            <div className="field-group" style={{ marginBottom: 'var(--space-md)' }}>
+              <label htmlFor="upstream-select" className="field-label">DNS upstream route</label>
+              <select
+                id="upstream-select"
+                className="select"
+                value={config?.upstream_dns || '1.1.1.1:853,8.8.8.8:853'}
                 onChange={(e) => updateUpstreamDNS(e.target.value)}
               >
-                <optgroup label="Presets (Concurrent DoT)">
+                <optgroup label="Concurrent DoT presets">
                   <option value="1.1.1.1:853,8.8.8.8:853">Automatic (Cloudflare + Google)</option>
                   <option value="1.1.1.1:853,9.9.9.9:853">Privacy Focus (Cloudflare + Quad9)</option>
-                  <option value="9.9.9.9:853,94.140.14.14:853">Security Focus (Quad9 + AdGuard DNS)</option>
-                  <option value="94.140.14.14:853,1.1.1.3:853">Filtering Focus (AdGuard DNS + Cloudflare Family)</option>
+                  <option value="9.9.9.9:853,94.140.14.14:853">Security Focus (Quad9 + AdGuard)</option>
+                  <option value="94.140.14.14:853,1.1.1.3:853">Filtering Focus (AdGuard + Cloudflare Family)</option>
                 </optgroup>
-                <optgroup label="Specific Providers (DoT)">
+                <optgroup label="Single DoT providers">
                   <option value="8.8.8.8:853">Google Public DNS</option>
                   <option value="1.1.1.1:853">Cloudflare</option>
                   <option value="9.9.9.9:853">Quad9</option>
                   <option value="94.140.14.14:853">AdGuard DNS</option>
                 </optgroup>
               </select>
-              <p style={{fontSize: '0.7rem', color: '#888', marginTop: '8px', marginBottom: 0}}>
-                {config?.upstream_dns === "1.1.1.1:853,9.9.9.9:853" ? "Uses Cloudflare + Quad9 securely (DoT)." :
-                 config?.upstream_dns === "9.9.9.9:853,94.140.14.14:853" ? "Uses Quad9 + AdGuard DNS securely (DoT)." :
-                 config?.upstream_dns === "94.140.14.14:853,1.1.1.3:853" ? "Uses AdGuard DNS + Cloudflare Family securely (DoT)." :
-                 config?.upstream_dns === "8.8.8.8:853" ? "Uses Google Public DNS securely (DoT)." :
-                 config?.upstream_dns === "1.1.1.1:853" ? "Uses Cloudflare securely (DoT)." :
-                 config?.upstream_dns === "9.9.9.9:853" ? "Uses Quad9 securely (DoT)." :
-                 config?.upstream_dns === "94.140.14.14:853" ? "Uses AdGuard DNS securely (DoT)." :
-                 "Uses the fastest available secure route automatically."}
-              </p>
             </div>
-            <div style={{ marginBottom: '1.5rem' }}>
-              <label style={{ display: 'block', fontSize: '0.8rem', color: '#888', marginBottom: '8px'}}>Local Device Address</label>
-              <div style={{ padding: '12px', backgroundColor: '#0d0d0d', border: '1px solid #2a2a2a', borderRadius: '4px', fontSize: '0.9rem', display: 'flex', justifyContent: 'space-between' }}>
-                <span>127.0.0.1:10053</span>
-                <span style={{color: '#888'}}>UDP</span>
-              </div>
-            </div>
-            <div style={{ display: 'flex', gap: '10px', marginBottom: '1rem' }}>
-              <a href="ublockdns://enable" style={{ textDecoration: 'none', flex: 1 }}>
-                <button className="btn btn-primary" style={{ width: '100%', backgroundColor: '#2ecc71', color: '#000' }}>ENABLE</button>
+
+            <div className="input-row" style={{ marginBottom: 'var(--space-xs)' }}>
+              <a href="ublockdns://enable" className="btn" style={{ flex: 1 }}>
+                Enable proxy
               </a>
-              <a href="ublockdns://disable" style={{ textDecoration: 'none', flex: 1 }}>
-                <button className="btn btn-primary" style={{ width: '100%', backgroundColor: '#e63946', color: '#fff' }}>DISABLE</button>
+              <a href="ublockdns://disable" className="btn" style={{ flex: 1 }}>
+                Disable proxy
               </a>
             </div>
-            <p style={{ fontSize: '0.75rem', color: '#888', marginBottom: '1rem', marginTop: '-0.5rem', textAlign: 'center' }}>System DNS Toggle (Windows Only)</p>
-            <button className="btn" style={{ width: '100%' }} onClick={() => setShowSettings(true)}>
-              <Settings size={16} style={{marginRight: '8px', verticalAlign: 'middle'}}/> SETTINGS
-            </button>
-          </div>
+            <p className="field-help">Windows system DNS protocol toggle (127.0.0.2:53 to 10053).</p>
+          </section>
 
-          <div className="card">
-            <div className="card-header" style={{display: 'flex', alignItems: 'center', gap: '8px'}}>
-               <div style={{width: 24, height: 24, backgroundColor: '#3498db', borderRadius: '4px', display: 'flex', alignItems: 'center', justifyContent: 'center'}}>
-                 <DownloadCloud size={14} color="#fff" />
-               </div>
-               BLOCKLIST UPDATER
-            </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '8px', fontSize: '0.85rem' }}>
-              <span style={{color: '#888'}}>Next Update In:</span>
-              <span style={{color: '#e0e0e0', fontWeight: 'bold'}}>{formatTimeUntil(updaterStatus?.nextUpdate)}</span>
-            </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '1.5rem', fontSize: '0.85rem' }}>
-              <span style={{color: '#888'}}>Last Update:</span>
-              <span style={{color: '#e0e0e0'}}>{formatLastUpdate(updaterStatus?.lastUpdate)}</span>
-            </div>
-            <button className="btn" style={{ width: '100%', backgroundColor: '#1a1a1a', border: '1px solid #333' }} onClick={forceUpdate}>
-              FORCE UPDATE NOW
-            </button>
-          </div>
-
-          <div className="card">
-            <div className="card-header">Protection</div>
-            
-            <div style={{ display: 'flex', border: '1px solid #2a2a2a', borderRadius: '4px', overflow: 'hidden', marginBottom: '1.5rem' }}>
-              <div onClick={() => updateUpstreamDNS('1.1.1.1:853,8.8.8.8:853')} style={{ flex: 1, padding: '8px', textAlign: 'center', borderRight: '1px solid #2a2a2a', cursor: 'pointer', backgroundColor: config?.upstream_dns === '1.1.1.1:853,8.8.8.8:853' ? '#e63946' : 'transparent' }}>Standard</div>
-              <div onClick={() => updateUpstreamDNS('94.140.14.14:853,1.1.1.3:853')} style={{ flex: 1, padding: '8px', textAlign: 'center', borderRight: '1px solid #2a2a2a', cursor: 'pointer', backgroundColor: config?.upstream_dns === '94.140.14.14:853,1.1.1.3:853' ? '#e63946' : 'transparent' }}>Family</div>
-              <div onClick={() => updateUpstreamDNS('9.9.9.9:853,94.140.14.14:853')} style={{ flex: 1, padding: '8px', textAlign: 'center', cursor: 'pointer', backgroundColor: config?.upstream_dns === '9.9.9.9:853,94.140.14.14:853' ? '#e63946' : 'transparent' }}>Strict</div>
+          <section className="panel">
+            <div className="panel__head">
+              <h2 className="panel__title">Protection posture</h2>
             </div>
 
-            <p style={{ fontSize: '0.8rem', color: '#888', marginBottom: '1.5rem' }}>Balanced protection for daily browsing.</p>
-
-            <div className="card-header">Extra Protections</div>
-            <div className="toggle-row">
-              <div className="toggle-info">
-                <h4>Adult content</h4>
-                <p>Blocks adult and explicit domains.</p>
-              </div>
-              <label className="switch">
-                <input 
-                  type="checkbox" 
-                  checked={config?.blocklists?.includes('https://nsfw.oisd.nl/') || false}
-                  onChange={() => toggleList('https://nsfw.oisd.nl/')}
-                />
-                <span className="slider"></span>
-              </label>
-            </div>
-            <div className="toggle-row">
-              <div className="toggle-info">
-                <h4>Gambling</h4>
-                <p>Blocks betting, casinos, and gambling domains.</p>
-              </div>
-              <label className="switch">
-                <input 
-                  type="checkbox" 
-                  checked={config?.blocklists?.includes('https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/gambling.txt') || false}
-                  onChange={() => toggleList('https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/gambling.txt')}
-                />
-                <span className="slider"></span>
-              </label>
-            </div>
-            <div className="toggle-row" style={{borderBottom: 'none'}}>
-              <div className="toggle-info">
-                <h4>Social apps</h4>
-                <p>Blocks major social-network domains.</p>
-              </div>
-              <label className="switch">
-                <input 
-                  type="checkbox" 
-                  checked={config?.blocklists?.includes('https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/social.txt') || false}
-                  onChange={() => toggleList('https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/social.txt')}
-                />
-                <span className="slider"></span>
-              </label>
-            </div>
-
-            <div className="card-header" style={{marginTop: '1.5rem'}}>Settings</div>
-            
-            <div className="toggle-row" style={{ cursor: 'pointer' }} onClick={() => setShowExceptions(true)}>
-              <div className="toggle-info">
-                <h4 style={{color: '#e0e0e0'}}>Site Exceptions</h4>
-                <p>{config?.custom_rules?.length || 0} rules</p>
-              </div>
-              <span style={{ color: '#888' }}>&gt;</span>
-            </div>
-
-            <div className="toggle-row" style={{ borderBottom: 'none', cursor: 'pointer' }} onClick={() => setShowAdvanced(true)}>
-              <div className="toggle-info">
-                <h4 style={{color: '#e0e0e0'}}>Advanced Lists</h4>
-                <p>{config?.blocklists?.length || 0} lists enabled</p>
-              </div>
-              <span style={{ color: '#888' }}>&gt;</span>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {selectedDomain && (
-        <div className="modal-overlay" onClick={() => setSelectedDomain(null)}>
-          <div className="modal-content" style={{maxWidth: '600px'}} onClick={e => e.stopPropagation()}>
-            <div className="modal-header">
-              <div style={{ display: 'flex', alignItems: 'center', gap: '12px', fontWeight: 700, fontSize: '1.2rem' }}>
-                <div style={{width: 32, height: 32, borderRadius: '50%', backgroundColor: '#e63946', color: 'white', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '1rem'}}>
-                  B
-                </div>
-                {selectedDomain}
-              </div>
-              <button className="close-btn" onClick={() => setSelectedDomain(null)}>X</button>
-            </div>
-            
-            <div className="modal-body" style={{padding: '20px'}}>
-              {/* Tags */}
-              <div style={{display: 'flex', gap: '8px', marginBottom: '20px'}}>
-                <span style={{fontSize: '0.7rem', color: '#888', border: '1px dashed #2a2a2a', padding: '4px 8px', borderRadius: '4px'}}>MY DEVICE</span>
-                <span style={{fontSize: '0.7rem', color: '#888', border: '1px dashed #2a2a2a', padding: '4px 8px', borderRadius: '4px'}}>127.0.0.1</span>
-              </div>
-
-              {/* Stats Grid */}
-              <div style={{display: 'flex', gap: '10px', marginBottom: '20px'}}>
-                <div style={{flex: 1, backgroundColor: '#0d0d0d', border: '1px solid #2a2a2a', padding: '15px', borderRadius: '4px', textAlign: 'center'}}>
-                  <h2 style={{margin: '0 0 10px 0'}}>{domainStats ? domainStats.queries : '...'}</h2>
-                  <span style={{fontSize: '0.7rem', color: '#888'}}>QUERIES</span>
-                </div>
-                <div style={{flex: 1, backgroundColor: '#0d0d0d', border: '1px solid #2a2a2a', padding: '15px', borderRadius: '4px', textAlign: 'center', borderBottom: '2px solid #e63946'}}>
-                  <h2 style={{margin: '0 0 10px 0'}}>{domainStats ? domainStats.blocked : '...'}</h2>
-                  <span style={{fontSize: '0.7rem', color: '#888'}}>BLOCKED</span>
-                </div>
-                <div style={{flex: 1, backgroundColor: '#0d0d0d', border: '1px solid #2a2a2a', padding: '15px', borderRadius: '4px', textAlign: 'center'}}>
-                  <h2 style={{margin: '0 0 10px 0'}}>{domainStats ? domainStats.block_rate.toFixed(1) : '...'}%</h2>
-                  <span style={{fontSize: '0.7rem', color: '#888'}}>BLOCK RATE</span>
-                </div>
-              </div>
-
-              {/* Domain Map */}
-              <div style={{backgroundColor: '#0d0d0d', border: '1px solid #2a2a2a', padding: '15px', borderRadius: '4px', marginBottom: '20px', height: '200px', display: 'flex', flexDirection: 'column'}}>
-                <span style={{fontSize: '0.8rem', color: '#888', marginBottom: 'auto'}}>DOMAIN MAP</span>
-                <div style={{display: 'flex', justifyContent: 'center', alignItems: 'center', flex: 1, position: 'relative'}}>
-                  <svg width="100%" height="100%" style={{position: 'absolute', top: 0, left: 0}}>
-                    <line x1="50%" y1="30" x2="50%" y2="100" stroke={domainStats?.is_blocked ? "#e63946" : "#2ecc71"} strokeWidth="2" />
-                  </svg>
-                  <div style={{position: 'absolute', top: 10, display: 'flex', flexDirection: 'column', alignItems: 'center'}}>
-                    <div style={{width: 40, height: 40, borderRadius: '50%', border: '1px solid #888', display: 'flex', alignItems: 'center', justifyContent: 'center', backgroundColor: '#151515', zIndex: 2}}>
-                      <Shield size={20} color="#888"/>
-                    </div>
-                    <span style={{fontSize: '0.7rem', color: '#888', marginTop: 4, zIndex: 2, padding: '2px 6px', backgroundColor: '#0d0d0d', borderRadius: '4px'}}>My Device</span>
-                  </div>
-                  <div style={{position: 'absolute', top: 100, display: 'flex', flexDirection: 'column', alignItems: 'center'}}>
-                    <div style={{width: 40, height: 40, borderRadius: '50%', backgroundColor: '#fff', border: `2px solid ${domainStats?.is_blocked ? '#e63946' : '#2ecc71'}`, display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 2}}>
-                      <b style={{color: domainStats?.is_blocked ? '#e63946' : '#2ecc71'}}>{domainStats?.is_blocked ? 'B' : 'A'}</b>
-                    </div>
-                    <span style={{fontSize: '0.7rem', color: '#fff', marginTop: 4, zIndex: 2, padding: '2px 6px', backgroundColor: '#0d0d0d', borderRadius: '4px'}}>{selectedDomain.replace(/\.$/, '')}</span>
-                  </div>
-                </div>
-              </div>
-
-              {/* Chart */}
-              <div style={{backgroundColor: '#0d0d0d', border: '1px solid #2a2a2a', padding: '15px', borderRadius: '4px', marginBottom: '20px'}}>
-                <span style={{fontSize: '0.8rem', color: '#888', display: 'block', marginBottom: '10px'}}>LAST {timeframe > 72 ? `${timeframe/24} DAYS` : `${timeframe} HOURS`}</span>
-                <div style={{ width: '100%', height: 150 }}>
-                  <ResponsiveContainer>
-                    <AreaChart data={domainChartData}>
-                      <XAxis dataKey="time" stroke="#888888" fontSize={10} tickLine={false} axisLine={false} />
-                      <Tooltip contentStyle={{backgroundColor: '#151515', borderColor: '#2a2a2a'}} />
-                      <Area type="monotone" dataKey="blocked" stroke="#e63946" fillOpacity={0.1} fill="#e63946" />
-                      <Area type="monotone" dataKey="queries" stroke="#888888" fillOpacity={0} />
-                    </AreaChart>
-                  </ResponsiveContainer>
-                </div>
-              </div>
-
-              {/* Attribution */}
-              {domainStats?.is_blocked && (
-                <div style={{backgroundColor: '#0d0d0d', border: '1px solid #2a2a2a', padding: '15px', borderRadius: '4px', marginBottom: '20px'}}>
-                  <h3 style={{marginTop: 0, color: '#e63946', textTransform: 'uppercase'}}>{selectedDomain} IS BLOCKED</h3>
-                  <p style={{fontSize: '0.8rem', color: '#888'}}>
-                    Recent query history attributed blocked requests to this blocklist. This is a live config check.
-                  </p>
-                  <span style={{fontSize: '0.75rem', border: '1px dashed #2a2a2a', padding: '4px 8px', borderRadius: '4px', color: '#e0e0e0', display: 'inline-block'}}>
-                    {domainStats.list_id > 0 && domainStats.list_id <= knownLists.length 
-                      ? knownLists[domainStats.list_id - 1].name.toUpperCase() 
-                      : (domainStats.list_id > knownLists.length ? "CUSTOM RULE" : "UNKNOWN")}
-                  </span>
-                </div>
-              )}
-
-              {/* Quick Actions */}
-              <div style={{backgroundColor: '#0d0d0d', border: '1px solid #2a2a2a', padding: '15px', borderRadius: '4px'}}>
-                <span style={{fontSize: '0.8rem', color: '#888', display: 'block', marginBottom: '10px'}}>QUICK ACTIONS</span>
-                <div style={{display: 'flex', gap: '10px'}}>
-                  <button className="btn" style={{flex: 1, backgroundColor: '#e63946', color: 'white', border: 'none'}} onClick={() => addCustomRule(selectedDomain, true)}>
-                    <ShieldAlert size={16} style={{marginRight: 8, verticalAlign: 'middle'}}/> BLOCK
-                  </button>
-                  <button className="btn" style={{flex: 1}} onClick={() => addCustomRule(selectedDomain, false)}>
-                    ALLOW
-                  </button>
-                </div>
-                <p style={{fontSize: '0.7rem', color: '#888', marginTop: '10px', marginBottom: 0}}>
-                  Rules apply to the domain and all its subdomains. Changes apply immediately on the next DNS lookup.
-                </p>
-              </div>
-
-            </div>
-          </div>
-        </div>
-      )}
-
-      {showAdvanced && (
-        <div className="modal-overlay" onClick={() => setShowAdvanced(false)}>
-          <div className="modal-content" onClick={e => e.stopPropagation()}>
-            <div className="modal-header">
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 700 }}>
-                <ShieldAlert color="#e63946" size={20} />
-                uBlockDNS Advanced Lists
-              </div>
-              <button className="close-btn" onClick={() => setShowAdvanced(false)}>X</button>
-            </div>
-            <div className="modal-body">
-              <div className="card-header" style={{ display: 'flex', justifyContent: 'space-between' }}>
-                <span>RECOMMENDED DNS LISTS</span>
-                <span>{config?.blocklists?.length || 0}/{knownLists.length}</span>
-              </div>
-              
-              {knownLists.map((list, i) => (
-                <div className="toggle-row" key={i}>
-                  <div className="toggle-info">
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '4px' }}>
-                      <h4 style={{ margin: 0 }}>{list.name}</h4>
-                      <span style={{ fontSize: '0.65rem', border: '1px solid #2a2a2a', padding: '2px 4px', borderRadius: '4px', color: '#888'}}>DNS-NATIVE</span>
-                    </div>
-                    <p>{list.desc}</p>
-                  </div>
-                  <label className="switch">
-                    <input 
-                      type="checkbox" 
-                      checked={config?.blocklists?.includes(list.url) || false} 
-                      onChange={() => toggleList(list.url)}
-                    />
-                    <span className="slider"></span>
-                  </label>
-                </div>
+            <div className="seg-group seg-group--three" style={{ width: '100%', marginBottom: 'var(--space-sm)' }} role="group" aria-label="Protection presets">
+              {PROTECTION_MODES.map((mode) => (
+                <button
+                  key={mode.label}
+                  type="button"
+                  className="seg-btn"
+                  style={{ flex: 1 }}
+                  aria-pressed={config?.upstream_dns === mode.value}
+                  onClick={() => updateUpstreamDNS(mode.value)}
+                >
+                  {mode.label}
+                </button>
               ))}
             </div>
-          </div>
-        </div>
-      )}
+            <p className="panel__meta" style={{ marginBottom: 'var(--space-md)' }}>
+              {activeProtection?.summary || 'Custom DNS upstream configuration active.'}
+            </p>
 
-      {showExceptions && (
-        <div className="modal-overlay" onClick={() => setShowExceptions(false)}>
-          <div className="modal-content" onClick={e => e.stopPropagation()}>
-            <div className="modal-header">
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 700 }}>
-                <ShieldAlert color="#e63946" size={20} />
-                uBlockDNS Site Exceptions
+            {EXTRA_LISTS.map((item) => (
+              <div key={item.url} className="toggle-row">
+                <div className="toggle-row__info">
+                  <div className="toggle-row__title">{item.name}</div>
+                  <p className="toggle-row__desc">{item.desc}</p>
+                </div>
+                <label className="switch" aria-label={`Toggle ${item.name}`}>
+                  <input
+                    type="checkbox"
+                    checked={config?.blocklists?.includes(item.url) || false}
+                    onChange={() => toggleList(item.url)}
+                  />
+                  <span className="slider" />
+                </label>
               </div>
-              <button className="close-btn" onClick={() => setShowExceptions(false)}>X</button>
-            </div>
-            <div className="modal-body">
-              <div style={{ display: 'flex', marginBottom: '1rem' }}>
-                <input 
-                  type="text" 
-                  value={customRuleInput}
-                  onChange={(e) => setCustomRuleInput(e.target.value)}
-                  placeholder="Add domain... e.g. ||example.com^ or just example.com" 
-                  style={{ flex: 1, padding: '12px', backgroundColor: '#0d0d0d', border: '1px solid #2a2a2a', color: 'white', borderTopLeftRadius: '4px', borderBottomLeftRadius: '4px', outline: 'none' }} 
-                />
-                <button 
-                  className="btn" 
-                  onClick={() => { addCustomRule(customRuleInput, true); setCustomRuleInput(''); }}
-                  style={{ borderLeft: 'none', borderRadius: '0', backgroundColor: '#2a2a2a' }}
-                >
-                  BLOCK
-                </button>
-                <button 
-                  className="btn" 
-                  onClick={() => { addCustomRule(customRuleInput, false); setCustomRuleInput(''); }}
-                  style={{ borderTopLeftRadius: '0', borderBottomLeftRadius: '0' }}
-                >
-                  ALLOW
-                </button>
-              </div>
+            ))}
 
-              <div style={{ border: '1px dashed #2a2a2a', padding: '2rem', textAlign: 'center', color: '#888', borderRadius: '4px', marginBottom: '1rem' }}>
-                {config?.custom_rules?.length > 0 ? (
-                  <ul style={{ listStyle: 'none', padding: 0, margin: 0, textAlign: 'left' }}>
-                    {config.custom_rules.map((ruleStr, i) => {
-                      const { domain, isAllowed, isEnabled, raw } = parseRuleForDisplay(ruleStr)
-                      return (
-                        <li key={i} style={{ padding: '12px 0', borderBottom: '1px solid #2a2a2a', color: '#e0e0e0', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '12px', opacity: isEnabled ? 1 : 0.5 }}>
-                            <span style={{
-                              padding: '2px 6px',
-                              borderRadius: '4px',
-                              fontSize: '0.7rem',
-                              fontWeight: 'bold',
-                              backgroundColor: isAllowed ? 'rgba(76, 175, 80, 0.2)' : 'rgba(230, 57, 70, 0.2)',
-                              color: isAllowed ? '#4caf50' : '#e63946'
-                            }}>
-                              {isAllowed ? 'ALLOW' : 'BLOCK'}
-                            </span>
-                            <span style={{ fontFamily: 'monospace', fontSize: '0.9rem', textDecoration: isEnabled ? 'none' : 'line-through' }}>{domain}</span>
-                          </div>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-                            <label className="switch" style={{ transform: 'scale(0.8)', margin: 0 }}>
-                              <input 
-                                type="checkbox" 
-                                checked={isEnabled}
-                                onChange={() => toggleCustomRuleState(raw)}
-                              />
-                              <span className="slider round"></span>
-                            </label>
-                            <button onClick={() => removeCustomRule(raw)} style={{background: 'none', border: 'none', color: '#888', cursor: 'pointer', padding: '4px'}} title="Delete Rule">
-                              <X size={18} />
-                            </button>
-                          </div>
-                        </li>
-                      )
-                    })}
-                  </ul>
-                ) : "No custom rules yet"}
-              </div>
-              <p style={{ fontSize: '0.8rem', color: '#888', marginBottom: '1rem' }}>Custom rules override filter lists.</p>
-              
-              <div style={{ display: 'flex', gap: '1rem' }}>
-                <button className="btn" style={{ flex: 1 }}><DownloadCloud size={16} style={{marginRight: '8px', verticalAlign: 'middle'}}/> IMPORT</button>
-                <button className="btn" style={{ flex: 1 }}>COPY ALL</button>
-              </div>
+            <div style={{ marginTop: 'var(--space-md)', display: 'flex', flexDirection: 'column', gap: 'var(--space-xs)' }}>
+              <button type="button" className="btn" style={{ justifyContent: 'space-between' }} onClick={() => setShowExceptions(true)}>
+                <span>Site exceptions</span>
+                <span className="mono-cell">{config?.custom_rules?.length || 0} rules</span>
+              </button>
+              <button type="button" className="btn" style={{ justifyContent: 'space-between' }} onClick={() => setShowAdvanced(true)}>
+                <span>Blocklist catalog</span>
+                <span className="mono-cell">{config?.blocklists?.length || 0}/{knownLists.length}</span>
+              </button>
             </div>
-          </div>
-        </div>
-      )}
+          </section>
+
+          <section className="panel">
+            <div className="panel__head">
+              <h2 className="panel__title">Feed synchronization</h2>
+              <span className="chip mono-cell">{config?.blocklists?.length || 0} active</span>
+            </div>
+            <div className="toggle-row">
+              <span className="panel__meta">Next sync</span>
+              <span className="mono-cell">{formatTimeUntil(updaterStatus?.nextUpdate)}</span>
+            </div>
+            <div className="toggle-row" style={{ marginBottom: 'var(--space-md)' }}>
+              <span className="panel__meta">Last sync</span>
+              <span className="mono-cell">{formatLastUpdate(updaterStatus?.lastUpdate)}</span>
+            </div>
+            <button type="button" className="btn btn--primary" style={{ width: '100%' }} onClick={forceUpdate}>
+              <RefreshCw size={15} aria-hidden="true" />
+              Sync feeds now
+            </button>
+          </section>
+        </aside>
+      </main>
+
+      <DomainInspectorModal
+        domain={selectedDomain}
+        domainStats={domainStats}
+        domainFeatures={domainFeatures}
+        chartData={domainChartData}
+        timeframe={timeframe}
+        knownLists={knownLists}
+        onClose={() => setSelectedDomain(null)}
+        onAddCustomRule={addCustomRule}
+      />
+
+      <ListsModal
+        open={showAdvanced}
+        knownLists={knownLists}
+        activeLists={config?.blocklists}
+        onToggleList={toggleList}
+        onClose={() => setShowAdvanced(false)}
+      />
+
+      <ExceptionsModal
+        open={showExceptions}
+        rules={config?.custom_rules}
+        onClose={() => setShowExceptions(false)}
+        onAddRule={addCustomRule}
+        onToggleRule={toggleCustomRuleState}
+        onRemoveRule={removeCustomRule}
+        onBulkImport={bulkImportRules}
+      />
 
       {showSettings && (
-        <div className="modal-overlay" onClick={() => setShowSettings(false)}>
-          <div className="modal-content" onClick={e => e.stopPropagation()}>
-            <div className="modal-header">
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 700 }}>
-                <Settings color="#e0e0e0" size={20} />
-                Global Settings
-              </div>
-              <button className="close-btn" onClick={() => setShowSettings(false)}>X</button>
-            </div>
-            <div className="modal-body">
-              <form onSubmit={saveSettings}>
-                <div style={{ marginBottom: '1.5rem' }}>
-                  <label style={{ display: 'block', fontSize: '0.8rem', color: '#888', marginBottom: '8px'}}>Upstream DNS Server</label>
-                  <input 
-                    name="upstream_dns"
-                    type="text" 
-                    defaultValue={config?.upstream_dns || ''}
-                    placeholder="e.g. 1.1.1.1:53" 
-                    style={{ width: '100%', padding: '12px', backgroundColor: '#0d0d0d', border: '1px solid #2a2a2a', color: 'white', borderRadius: '4px', outline: 'none' }} 
-                  />
-                  <p style={{ fontSize: '0.75rem', color: '#888', marginTop: '8px' }}>The external DNS server used for resolving allowed domains.</p>
-                </div>
-                <div style={{ display: 'flex', gap: '1rem', justifyContent: 'flex-end' }}>
-                  <button type="button" className="btn" onClick={() => setShowSettings(false)}>CANCEL</button>
-                  <button type="submit" className="btn btn-primary" style={{ backgroundColor: '#2ecc71', color: '#000' }}>SAVE CHANGES</button>
-                </div>
-              </form>
-            </div>
-          </div>
-        </div>
+        <SettingsModal
+          open={showSettings}
+          upstreamDns={config?.upstream_dns}
+          authEnabled={authStatus.enabled}
+          onSaveUpstream={updateUpstreamDNS}
+          onUpdatePasscode={handleUpdatePasscode}
+          onClose={() => setShowSettings(false)}
+        />
       )}
     </>
   )

@@ -10,3 +10,10 @@ history.json
 *.exe
 *.txt
 data/
+.hallmark/
+analytics/.venv/
+analytics/.pytest_cache/
+analytics/**/__pycache__/
+analytics/*.duckdb*
+analytics/src/*.egg-info/
+*.egg-info/

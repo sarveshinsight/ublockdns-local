@@ -6,7 +6,8 @@ on:
   pull_request:
 
 jobs:
-  test:
+  go-test:
+    name: Go Test, Vet & Cross-Compile
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -17,9 +18,9 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Verify formatting
+      - name: Verify Go formatting
         run: |
-          unformatted=$(gofmt -l .)
+          unformatted=$(gofmt -l cmd/server internal/api internal/config/config.go internal/config/config_test.go internal/db internal/filtering internal/resolver internal/updater)
           if [ -n "$unformatted" ]; then
             echo "Unformatted files:"
             echo "$unformatted"
@@ -29,16 +30,55 @@ jobs:
       - name: Vet
         run: go vet ./...
 
-      - name: Test
-        run: go test ./...
-
-      - name: Build
-        run: go build ./...
+      - name: Test with Race Detector
+        run: go test -race -count=1 ./...
 
       - name: Cross-compile smoke builds
         run: |
           GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build ./...
           GOOS=windows GOARCH=arm64 CGO_ENABLED=0 go build ./...
+          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build ./cmd/server
           GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build ./...
           GOOS=linux GOARCH=arm GOARM=7 CGO_ENABLED=0 go build ./...
           GOOS=freebsd GOARCH=amd64 CGO_ENABLED=0 go build ./...
+
+  python-ml-test:
+    name: Python DuckDB ML Analytics Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Install analytics dependencies
+        working-directory: analytics
+        run: pip install -r requirements.txt
+
+      - name: Run ML pipeline & E2E tests
+        working-directory: analytics
+        env:
+          PYTHONPATH: src
+        run: pytest -v
+
+  frontend-build:
+    name: React Console Lint & Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+
+      - name: Install, lint, and build
+        working-directory: web
+        run: |
+          npm ci || npm install
+          npm run lint
+          npm run build

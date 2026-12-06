@@ -4,13 +4,43 @@ services:
     container_name: local-ublockdns-ui
     ports:
       - "10053:53/udp"
+      - "10053:53/tcp"
       - "8080:8080"
     volumes:
       - ./config.yaml:/root/config.yaml
       - ublockdns_data:/root/data
     environment:
       - GOMEMLIMIT=100MiB
+      - UBLOCKDNS_API_ADDR=0.0.0.0:8080
+      - UBLOCKDNS_ANALYTICS_URL=http://analytics:8090
+      - UBLOCKDNS_STREAM_TOKEN=${UBLOCKDNS_STREAM_TOKEN:-ublockdns-stream-token}
+      - UBLOCKDNS_ALLOWED_HOSTS=${UBLOCKDNS_ALLOWED_HOSTS:-localhost,127.0.0.1,::1,ublockdns}
+    restart: unless-stopped
+
+  analytics:
+    build: ./analytics
+    container_name: local-ublockdns-analytics
+    expose:
+      - "8090"
+    volumes:
+      - ublockdns_data:/var/lib/ublockdns:ro
+      - analytics_data:/app/data
+    environment:
+      - GO_API_URL=http://ublockdns:8080
+      - UBLOCKDNS_STREAM_TOKEN=${UBLOCKDNS_STREAM_TOKEN:-ublockdns-stream-token}
+      - UBLOCKDNS_SQLITE_PATH=/var/lib/ublockdns/ublockdns.db
+      - UBLOCKDNS_DUCKDB_PATH=/app/data/analytics.duckdb
+      - ANALYTICS_HOST=0.0.0.0
+      - ANALYTICS_PORT=8090
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=2)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    depends_on:
+      - ublockdns
     restart: unless-stopped
 
 volumes:
   ublockdns_data:
+  analytics_data:
